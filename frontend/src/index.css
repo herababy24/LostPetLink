@@ -1,0 +1,37 @@
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=DM+Serif+Display:ital@0;1&display=swap');
+
+:root {
+  font-family: 'DM Sans', 'Segoe UI', sans-serif;
+  color: #233746;
+  background: #fff;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  --ink: #253947;
+  --muted: #6f818c;
+  --blue: #477d94;
+  --blue-dark: #35677e;
+  --blue-soft: #e9f4f7;
+  --blue-pale: #f3f9fa;
+  --coral: #e37b72;
+  --green: #4f9e89;
+  --line: #e7eef0;
+  --serif: 'DM Serif Display', Georgia, serif;
+  --shadow: 0 16px 42px rgba(48, 83, 101, .09);
+  font-optical-sizing: auto;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 320px; min-height: 100vh; }
+button, input, select, textarea { font: inherit; }
+button, a, select { -webkit-tap-highlight-color: transparent; }
+button { cursor: pointer; }
+a { color: inherit; text-decoration: none; }
+img { display: block; max-width: 100%; }
+main { flex: 1; }
+#root { min-height: 100vh; display: flex; flex-direction: column; }
+::selection { color: #203c4a; background: #cce5eb; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; }
+}

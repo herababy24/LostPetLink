@@ -29,6 +29,10 @@ npm install
 npm run dev
 ```
 
+## Backend tests
+
+From `backend`, run `npm test`. These tests use an in-memory fake database and do not connect to MySQL or modify database records.
+
 The client uses `http://localhost:4000/api` by default. Override this in `frontend/.env` with `VITE_API_URL` if needed. The API listens on port 4000 and only accepts browser requests from the comma-separated origins in `CLIENT_ORIGIN`.
 
 ## Implemented functionality
@@ -36,7 +40,7 @@ The client uses `http://localhost:4000/api` by default. Override this in `fronte
 - Register, sign in/out, profile, and protected dashboard.
 - Create, edit, close, and delete lost/found reports; image upload accepts JPEG, PNG, and WebP files up to 5 MB.
 - Public report search, filters, details, owner contact information, and recent-report statistics.
-- Leaflet/OpenStreetMap map selection and map browsing; coordinates are stored only when picked on the map.
+- Leaflet/OpenStreetMap map selection and browsing with Photon/OpenStreetMap location suggestions; selected coordinates are stored with reports. Search suggestions are debounced and attributed to Photon/OpenStreetMap.
 - Explainable field-based lost/found match scores (not AI/image matching), persisted match pairs, in-app notifications, and Socket.IO notification events.
 - REST API validation, parameterized SQL, bcrypt password hashes, JWT auth, upload validation, rate limiting, and Helmet headers.
 

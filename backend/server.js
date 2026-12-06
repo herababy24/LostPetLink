@@ -1,7 +1,6 @@
 import 'dotenv/config'
 import http from 'node:http'
 import path from 'node:path'
-import { unlink } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import express from 'express'
 import cors from 'cors'
@@ -12,7 +11,7 @@ import jwt from 'jsonwebtoken'
 import { Server } from 'socket.io'
 import pool from './config/db.js'
 import { requireAuth } from './middleware/auth.js'
-import { petPhotoUpload, verifyPetPhoto } from './middleware/upload.js'
+import { petPhotoUpload, removePetPhoto, verifyPetPhoto } from './middleware/upload.js'
 import { matchNewReport, notifyNearbyReport } from './services/matching.js'
 
 const app = express()
@@ -61,6 +60,7 @@ io.use((socket, next) => {
   if (!token) return next(new Error('Authentication required'))
   try {
     socket.user = jwt.verify(token, process.env.JWT_SECRET)
+    if (!socket.user?.id) return next(new Error('Invalid authentication token'))
     return next()
   } catch {
     return next(new Error('Invalid authentication token'))
@@ -80,6 +80,13 @@ const requireReportKind = (req, res, next) => reportKind(req.params.kind)
   ? next()
   : fail(res, 400, 'Invalid report type.')
 const reportPhoto = (value) => value ? `/uploads/${path.basename(value)}` : null
+async function discardPetPhoto(photoPath) {
+  try {
+    await removePetPhoto(photoPath)
+  } catch (error) {
+    console.error('Unable to remove pet photo file:', error)
+  }
+}
 const normalizeReport = (row, kind) => ({
   ...row,
   kind,
@@ -119,7 +126,11 @@ function validateReport(body, kind) {
   if (!validCoordinate(body.latitude, -90, 90) || !validCoordinate(body.longitude, -180, 180)) {
     return 'Choose valid map coordinates or leave both coordinates blank.'
   }
-  if ((body.latitude === undefined) !== (body.longitude === undefined)) return 'Choose both map coordinates together.'
+  const hasLatitude = body.latitude !== undefined && body.latitude !== null
+    && !(typeof body.latitude === 'string' && !body.latitude.trim())
+  const hasLongitude = body.longitude !== undefined && body.longitude !== null
+    && !(typeof body.longitude === 'string' && !body.longitude.trim())
+  if (hasLatitude !== hasLongitude) return 'Choose both map coordinates together.'
   if (kind === 'lost' && !String(body.pet_name || '').trim()) return 'Pet name is required for lost pet reports.'
   return null
 }
@@ -133,8 +144,11 @@ function reportValues(body, kind, userId, photoPath, includeUser = true) {
   values.push(body.color.trim())
   if (kind === 'lost') values.push(body.distinguishing_features?.trim() || null)
   values.push(body[kinds[kind].locationField].trim())
-  values.push(body.latitude === undefined || body.latitude === '' ? null : Number(body.latitude))
-  values.push(body.longitude === undefined || body.longitude === '' ? null : Number(body.longitude))
+  const hasCoordinates = body.latitude !== undefined && body.latitude !== null
+    && body.longitude !== undefined && body.longitude !== null
+    && String(body.latitude).trim() !== '' && String(body.longitude).trim() !== ''
+  values.push(hasCoordinates ? Number(body.latitude) : null)
+  values.push(hasCoordinates ? Number(body.longitude) : null)
   values.push(body[kinds[kind].dateField])
   if (kind === 'lost') values.push(body.description?.trim() || null)
   values.push(photoPath)
@@ -297,19 +311,22 @@ app.post('/api/reports/:kind', requireAuth, requireReportKind, petPhotoUpload.si
   if (!kind) return fail(res, 400, 'Invalid report type.')
   const validationError = validateReport(req.body, req.params.kind)
   if (validationError) {
-    if (req.file) await unlink(req.file.path)
+    if (req.file) await discardPetPhoto(req.file.filename)
     return fail(res, 400, validationError)
   }
+  let saved = false
   try {
     const values = reportValues(req.body, req.params.kind, req.user.id, req.file?.filename || null)
     const [result] = await pool.execute(
       `INSERT INTO ${kind.table} (${reportColumns[req.params.kind]}) VALUES (${values.map(() => '?').join(', ')})`,
       values,
     )
+    saved = true
     await matchNewReport(req.params.kind, result.insertId, io)
     await notifyNearbyReport(req.params.kind, result.insertId, io)
     return res.status(201).json({ id: result.insertId })
   } catch (error) {
+    if (!saved && req.file) await discardPetPhoto(req.file.filename)
     return next(error)
   }
 })
@@ -319,17 +336,23 @@ app.put('/api/reports/:kind/:id', requireAuth, requireReportKind, petPhotoUpload
   if (!kind) return fail(res, 400, 'Invalid report type.')
   const validationError = validateReport(req.body, req.params.kind)
   if (validationError) {
-    if (req.file) await unlink(req.file.path)
+    if (req.file) await discardPetPhoto(req.file.filename)
     return fail(res, 400, validationError)
   }
+  let saved = false
   try {
     const [existing] = await pool.execute(`SELECT * FROM ${kind.table} WHERE id = ? AND user_id = ?`, [req.params.id, req.user.id])
-    if (!existing[0]) return fail(res, 404, 'Your report could not be found.')
+    if (!existing[0]) {
+      if (req.file) await discardPetPhoto(req.file.filename)
+      return fail(res, 404, 'Your report could not be found.')
+    }
     const allValues = reportValues(req.body, req.params.kind, req.user.id, req.file?.filename || existing[0].photo_path, false)
     const columns = reportColumns[req.params.kind].split(', ').slice(1)
     const assignments = columns.map((column) => `${column} = ?`).join(', ')
     await pool.execute(`UPDATE ${kind.table} SET ${assignments} WHERE id = ? AND user_id = ?`,
       [...allValues, req.params.id, req.user.id])
+    saved = true
+    if (req.file && existing[0].photo_path) await discardPetPhoto(existing[0].photo_path)
 
     const [owners] = await pool.execute(
       req.params.kind === 'lost'
@@ -340,13 +363,22 @@ app.put('/api/reports/:kind/:id', requireAuth, requireReportKind, petPhotoUpload
       [req.params.id, req.user.id],
     )
     for (const owner of owners) {
-      await pool.execute('INSERT INTO notifications (user_id, type, message) VALUES (?, ?, ?)',
-        [owner.user_id, 'report_update', `A ${req.body.pet_type.toLowerCase()} report was updated.`])
-      io.to(`user:${owner.user_id}`).emit('notification', { type: 'report_update', message: 'A related pet report was updated.' })
+      const message = `A ${req.body.pet_type.toLowerCase()} report was updated.`
+      const lostId = req.params.kind === 'lost' ? Number(req.params.id) : null
+      const foundId = req.params.kind === 'found' ? Number(req.params.id) : null
+      const [notification] = await pool.execute(
+        `INSERT INTO notifications (user_id, type, message, related_lost_pet_id, related_found_pet_id)
+         VALUES (?, 'report_update', ?, ?, ?)`,
+        [owner.user_id, message, lostId, foundId],
+      )
+      io.to(`user:${owner.user_id}`).emit('notification', {
+        id: notification.insertId, type: 'report_update', message, lostPetId: lostId, foundPetId: foundId,
+      })
     }
     await matchNewReport(req.params.kind, Number(req.params.id), io)
     return res.json({ id: Number(req.params.id) })
   } catch (error) {
+    if (!saved && req.file) await discardPetPhoto(req.file.filename)
     return next(error)
   }
 })
@@ -355,8 +387,11 @@ app.delete('/api/reports/:kind/:id', requireAuth, async (req, res, next) => {
   const kind = reportKind(req.params.kind)
   if (!kind) return fail(res, 400, 'Invalid report type.')
   try {
+    const [rows] = await pool.execute(`SELECT photo_path FROM ${kind.table} WHERE id = ? AND user_id = ?`, [req.params.id, req.user.id])
+    if (!rows[0]) return fail(res, 404, 'Your report could not be found.')
     const [result] = await pool.execute(`DELETE FROM ${kind.table} WHERE id = ? AND user_id = ?`, [req.params.id, req.user.id])
     if (!result.affectedRows) return fail(res, 404, 'Your report could not be found.')
+    await discardPetPhoto(rows[0].photo_path)
     return res.status(204).end()
   } catch (error) {
     return next(error)
@@ -390,12 +425,18 @@ app.patch('/api/reports/:kind/:id/status', requireAuth, async (req, res, next) =
     )
     for (const owner of owners) {
       const message = `A related pet report was updated to “${status}”.`
-      await pool.execute(
-        'INSERT INTO notifications (user_id, type, message) VALUES (?, \'report_update\', ?)',
-        [owner.user_id, message],
+      const lostId = req.params.kind === 'lost' ? Number(req.params.id) : null
+      const foundId = req.params.kind === 'found' ? Number(req.params.id) : null
+      const [notification] = await pool.execute(
+        `INSERT INTO notifications (user_id, type, message, related_lost_pet_id, related_found_pet_id)
+         VALUES (?, 'report_update', ?, ?, ?)`,
+        [owner.user_id, message, lostId, foundId],
       )
-      io.to(`user:${owner.user_id}`).emit('notification', { type: 'report_update', message })
+      io.to(`user:${owner.user_id}`).emit('notification', {
+        id: notification.insertId, type: 'report_update', message, lostPetId: lostId, foundPetId: foundId,
+      })
     }
+    await matchNewReport(req.params.kind, Number(req.params.id), io)
     return res.json({ updated: true, status })
   } catch (error) {
     return next(error)
@@ -428,6 +469,10 @@ app.get('/api/dashboard', requireAuth, async (req, res, next) => {
       [req.user.id, req.user.id, req.user.id, req.user.id])
     const [notifications] = await pool.execute(
       'SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 30', [req.user.id])
+    const [unreadNotifications] = await pool.execute(
+      'SELECT COUNT(*) AS count FROM notifications WHERE user_id = ? AND is_read = FALSE',
+      [req.user.id],
+    )
     return res.json({
       counts: counts[0],
       lost: lost.map((row) => normalizeReport(row, 'lost')),
@@ -439,6 +484,7 @@ app.get('/api/dashboard', requireAuth, async (req, res, next) => {
         reasons: typeof row.reasons === 'string' ? JSON.parse(row.reasons) : row.reasons,
       })),
       notifications,
+      unreadNotificationCount: unreadNotifications[0].count,
     })
   } catch (error) {
     return next(error)
@@ -450,7 +496,7 @@ app.get('/api/matches', requireAuth, async (req, res, next) => {
     const [rows] = await pool.execute(
       `SELECT m.*, l.pet_name, l.pet_type, l.photo_path AS lost_photo, l.last_seen_location,
        f.photo_path AS found_photo, f.location_found, f.id AS found_id,
-       lu.user_id = ? AS owns_lost, fu.user_id = ? AS owns_found
+       l.user_id = ? AS owns_lost, f.user_id = ? AS owns_found
        FROM pet_matches m JOIN lost_pets l ON l.id = m.lost_pet_id
        JOIN found_pets f ON f.id = m.found_pet_id
        JOIN users lu ON lu.id = l.user_id JOIN users fu ON fu.id = f.user_id
@@ -477,6 +523,18 @@ app.patch('/api/notifications/:id/read', requireAuth, async (req, res, next) => 
       if (!rows[0]) return fail(res, 404, 'Notification not found.')
     }
     return res.json({ updated: true })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+app.patch('/api/notifications/read-all', requireAuth, async (req, res, next) => {
+  try {
+    const [result] = await pool.execute(
+      'UPDATE notifications SET is_read = TRUE WHERE user_id = ? AND is_read = FALSE',
+      [req.user.id],
+    )
+    return res.json({ updated: true, count: result.affectedRows })
   } catch (error) {
     return next(error)
   }

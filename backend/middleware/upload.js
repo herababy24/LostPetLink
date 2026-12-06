@@ -33,6 +33,17 @@ export const petPhotoUpload = multer({
   },
 })
 
+export async function removePetPhoto(photoPath) {
+  if (!photoPath) return
+  const filename = path.basename(photoPath)
+  if (filename !== photoPath) throw new Error('Invalid stored pet photo path.')
+  try {
+    await unlink(path.join(uploadDirectory, filename))
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+}
+
 export async function verifyPetPhoto(req, res, next) {
   if (!req.file) return next()
   let handle

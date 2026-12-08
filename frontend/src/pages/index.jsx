@@ -21,6 +21,9 @@ const today = () => {
 const showDate = (date) => date ? new Date(`${String(date).slice(0, 10)}T12:00:00`).toLocaleDateString(undefined, {
   month: 'short', day: 'numeric', year: 'numeric',
 }) : 'Date not listed'
+const showDateTime = (date) => date ? new Date(String(date).replace(' ', 'T')).toLocaleString(undefined, {
+  month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit',
+}) : 'Date not listed'
 const errorText = (error) => error?.message || 'Something went wrong. Please try again.'
 const distanceBetweenKm = (first, second) => {
   const radians = (degrees) => degrees * Math.PI / 180
@@ -49,13 +52,14 @@ function SectionHeading({ eyebrow, title, copy, link, to = '/browse' }) {
 }
 
 export function ReportCard({ report, compact = false }) {
-  const isLost = report.kind === 'lost'
+  const isFound = report.kind === 'found' || report.status === 'Found'
+  const statusLabel = report.status === 'Found' || report.kind === 'found' ? 'Found' : 'Missing'
   return <article className={`report-card ${compact ? 'report-card-compact' : ''}`}>
     <Link className="report-image" to={`/pet/${report.kind}/${report.id}`}>
       {report.photo
         ? <img src={photoUrl(report.photo)} alt={report.petName ? `${report.petName}, ${report.petType}` : `${report.petType} report`} loading="lazy" />
         : <div className="photo-placeholder"><PawPrint size={38} /><span>Photo not available</span></div>}
-      <span className={`status-pill ${isLost ? 'status-lost' : 'status-found'}`}>{isLost ? 'Missing' : 'Found'}</span>
+      <span className={`status-pill ${isFound ? 'status-found' : 'status-lost'}`}>{statusLabel}</span>
     </Link>
     <div className="report-content">
       <div className="report-title-line">
@@ -106,7 +110,7 @@ function HomeReportSection({ kind, reports, loading, failed }) {
     <SectionHeading
       eyebrow={isLost ? 'Help bring them home' : 'Help them find their people'}
       title={isLost ? 'Recently lost pets' : 'Recently found pets'}
-      copy={isLost ? 'A familiar face could be closer than you think.' : 'These pets are waiting to be reunited with their families.'}
+      copy={isLost ? 'A familiar face could be closer than you think.' : 'Recently reported found pets and missing pets now marked found.'}
       link={`View all ${isLost ? 'lost' : 'found'} pets`}
       to={`/browse?kind=${kind}`}
     />
@@ -139,8 +143,8 @@ export function HomePage() {
       .catch((cause) => setError(errorText(cause)))
       .finally(() => setLoading(false))
   }, [])
-  const lostReports = reports.filter((report) => report.kind === 'lost')
-  const foundReports = reports.filter((report) => report.kind === 'found')
+  const lostReports = reports.filter((report) => report.kind === 'lost' && report.status === 'Missing')
+  const foundReports = reports.filter((report) => report.kind === 'found' || report.status === 'Found')
   const submitSearch = (event) => {
     event.preventDefault()
     const search = searchText.trim()
@@ -196,7 +200,7 @@ export function HomePage() {
         <div className="stat-intro"><span className="eyebrow">Small acts, big reunions</span><strong>Neighbors helping<br />neighbors find their pets.</strong></div>
         <div className="stat-item"><span className="stat-number">{stats?.lostReports ?? '—'}</span><span>lost pet reports</span></div>
         <div className="stat-item"><span className="stat-number">{stats?.foundReports ?? '—'}</span><span>found pet reports</span></div>
-        <div className="stat-item"><span className="stat-number">{stats?.reunions ?? '—'}</span><span>reunions reported</span></div>
+        <div className="stat-item"><span className="stat-number">{stats?.foundLostReports ?? '—'}</span><span>missing pets marked found</span></div>
       </div>
     </section>
 
@@ -645,7 +649,9 @@ function ReportEditor({ kind, id }) {
     <div className="page-intro"><span className="eyebrow">{edit ? 'Update your report' : 'Every detail can help'}</span><h1>{edit ? 'Edit pet report' : kind === 'lost' ? 'Report a missing pet' : 'Report a found pet'}</h1><p>{kind === 'lost' ? 'Share what you know so neighbors can keep an eye out.' : 'A few details can help this pet get back to the people who love them.'}</p></div>
     <form className="report-form panel" onSubmit={submit}>
       {error && <Notice>{error}</Notice>}
-      {kind === 'lost' && <label className="field-label">Pet’s name *<input required maxLength={100} value={values.pet_name} onChange={update('pet_name')} placeholder="What do they answer to?" /></label>}
+      {kind === 'lost'
+        ? <label className="field-label">Pet’s name *<input required maxLength={100} value={values.pet_name} onChange={update('pet_name')} placeholder="What do they answer to?" /></label>
+        : <label className="field-label">Pet’s name <small>(if known)</small><input maxLength={100} value={values.pet_name} onChange={update('pet_name')} placeholder="If you know their name" /></label>}
       <div className="form-row">
         <label className="field-label">Pet type *<select value={values.pet_type} onChange={update('pet_type')}><option>Dog</option><option>Cat</option><option>Other</option></select></label>
         <label className="field-label">Breed<input maxLength={100} value={values.breed} onChange={update('breed')} placeholder="If you know it" /></label>
@@ -699,13 +705,15 @@ export function PetDetailPage() {
   if (error) return <section className="page-section"><Notice>{error}</Notice><Link to="/browse" className="text-link">Back to reports</Link></section>
   if (!report) return <div className="page-loading">Loading pet details…</div>
   const isLost = kind === 'lost'
+  const isFound = !isLost || report.status === 'Found'
+  const reportTerm = isFound ? 'found' : 'missing'
   const description = report.description || report.distinguishing_features || report.physical_description || report.additional_notes
   const contactEmail = typeof report.contactEmail === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(report.contactEmail)
     ? report.contactEmail
     : ''
   const petLabel = report.pet_name || `${report.pet_type} report`
   const emailSubject = `Question about ${petLabel} on LostPet Link`
-  const emailBody = `Hello ${report.reporter || 'there'},\n\nI saw your ${isLost ? 'missing' : 'found'} pet report for ${petLabel} (report #${id}). I may have some information that could help.\n\nPlease reply when convenient. Thank you for looking out for this pet.\n\n`
+  const emailBody = `Hello ${report.reporter || 'there'},\n\nI saw your ${reportTerm} pet report for ${petLabel} (report #${id}). I may have some information that could help.\n\nPlease reply when convenient. Thank you for looking out for this pet.\n\n`
   const gmailCompose = `https://mail.google.com/mail/?${new URLSearchParams({
     view: 'cm',
     fs: '1',
@@ -722,7 +730,7 @@ export function PetDetailPage() {
     <div className="detail-layout">
       <div className="detail-main">
         <div className="detail-photo">{report.photo ? <img src={photoUrl(report.photo)} alt={report.pet_name || report.pet_type} /> : <div className="photo-placeholder"><PawPrint size={54} /><span>No photo shared</span></div>}</div>
-        <span className={`status-pill ${isLost ? 'status-lost' : 'status-found'}`}>{report.status}</span>
+        <span className={`status-pill ${isFound ? 'status-found' : 'status-lost'}`}>{report.status}</span>
         <h1>{report.pet_name || `${report.pet_type} looking for their family`}</h1>
         <p className="detail-subtitle">{report.breed || report.pet_type}{report.gender && report.gender !== 'Unknown' ? ` · ${report.gender}` : ''}{report.age ? ` · ${report.age}` : ''}</p>
         <div className="detail-info-grid"><div><span className="detail-info-icon"><MapPin size={18} /></span><span><small>{isLost ? 'Last seen' : 'Found near'}</small><strong>{isLost ? report.last_seen_location : report.location_found}</strong></span></div><div><span className="detail-info-icon"><CalendarDays size={18} /></span><span><small>{isLost ? 'Last seen on' : 'Found on'}</small><strong>{showDate(isLost ? report.date_last_seen : report.date_found)}</strong></span></div></div>
@@ -731,7 +739,7 @@ export function PetDetailPage() {
         {report.latitude != null && report.longitude != null && <div className="detail-description"><h2>Location on the map</h2><Suspense fallback={<MapLoading height={300} />}><MapPanel reports={[{ ...report, id, kind, latitude: report.latitude, longitude: report.longitude, location: report.location || report.last_seen_location || report.location_found }]} height={300} /></Suspense></div>}
         {matches.length > 0 && <div className="detail-description"><h2>Possible matches</h2><MatchList matches={matches} /></div>}
       </div>
-      <aside className="contact-card"><span className="eyebrow">{isLost ? 'Help bring them home' : 'Help them find their people'}</span><h2>Know this pet?</h2><p>Get in touch with the person who shared this report. Please be kind and share only helpful information.</p><div className="contact-person"><span className="contact-avatar"><UserRound size={20} /></span><span><small>Reported by</small><strong>{report.reporter}</strong></span></div>
+      <aside className="contact-card"><span className="eyebrow">{isFound ? 'Help them find their people' : 'Help bring them home'}</span><h2>Know this pet?</h2><p>Get in touch with the person who shared this report. Please be kind and share only helpful information.</p><div className="contact-person"><span className="contact-avatar"><UserRound size={20} /></span><span><small>Reported by</small><strong>{report.reporter}</strong></span></div>
         {report.contactPhone && <a className="button button-primary button-full" href={`tel:${report.contactPhone}`}>Call {report.contactPhone}</a>}
         {contactEmail ? <>
           <a className="button button-outline button-full" href={gmailCompose} target="_blank" rel="noopener noreferrer">Email reporter</a>
@@ -777,6 +785,7 @@ export function DashboardPage() {
     try {
       await request()
       setMessage(successMessage)
+      if (key.startsWith('notification-')) window.dispatchEvent(new Event('lostpet:notifications-read'))
       setRefresh((value) => value + 1)
     } catch (cause) {
       setError(errorText(cause))
@@ -789,10 +798,10 @@ export function DashboardPage() {
   const markAllRead = () => performAction('notifications-all',
     () => api('/notifications/read-all', { method: 'PATCH' }), 'All notifications marked as read.')
   const updateStatus = (kind, id, status) => {
-    if (status === 'Reunited' && !window.confirm('Confirm that this pet has been reunited with its family?')) return
+    if (status === 'Found' && !window.confirm('Confirm this pet has been found?')) return
     return performAction(`report-status-${kind}-${id}`,
       () => api(`/reports/${kind}/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status }) }),
-      status === 'Reunited' ? 'Report marked as reunited.' : 'Report status updated.')
+      status === 'Found' ? 'Report marked as found.' : 'Report status updated.')
   }
   const remove = (kind, id) => {
     if (!window.confirm('Delete this report? This can’t be undone.')) return
@@ -829,7 +838,7 @@ export function DashboardPage() {
               <Link className="notification-link" to={target} onClick={() => { if (!notification.is_read) markRead(notification.id) }}>
                 <strong>{notification.type.replaceAll('_', ' ')}</strong>
                 <small>{notification.message}</small>
-                <small>{showDate(notification.created_at)}</small>
+                <small>{showDateTime(notification.created_at)}</small>
               </Link>
               {!notification.is_read && <button type="button" className="unread-label" onClick={() => markRead(notification.id)} disabled={Boolean(busyAction)}>{busyAction === `notification-${notification.id}` ? 'Marking…' : 'Mark read'}</button>}
             </div>
@@ -842,14 +851,14 @@ export function DashboardPage() {
 }
 
 function DashboardReport({ report, onStatus, onDelete, busy }) {
-  const isLost = report.kind === 'lost'
+  const isFound = report.kind === 'found' || report.status === 'Found'
   return <div className="dashboard-report">
     <Link className="dashboard-thumb" to={`/pet/${report.kind}/${report.id}`}>{report.photo ? <img src={photoUrl(report.photo)} alt="" /> : <PawPrint size={21} />}</Link>
     <div className="dashboard-report-info"><strong>{report.petName || `${report.petType} found`}</strong><span>{report.location}</span><small>{showDate(report.date)}</small></div>
-    <span className={`status-pill ${isLost ? 'status-lost' : 'status-found'}`}>{report.status}</span>
+    <span className={`status-pill ${isFound ? 'status-found' : 'status-lost'}`}>{report.status}</span>
     <div className="dashboard-report-actions"><Link to={`/report/${report.kind}/${report.id}`} aria-label="Edit report"><span className="action-text">Edit</span></Link>
-      {report.status !== 'Reunited' && report.status !== 'Closed' && <button type="button" className="dashboard-reunite-button" disabled={busy} onClick={() => onStatus(report.kind, report.id, 'Reunited')}><CheckCircle2 size={14} /> Mark as reunited</button>}
-      <label className="status-select" aria-label={`Update status for ${report.petName || report.petType}`}><select value={report.status} disabled={busy} onChange={(event) => onStatus(report.kind, report.id, event.target.value)} aria-label="Update report status">{(isLost ? ['Missing', 'Reunited', 'Closed'] : ['Looking for owner', 'Reunited', 'Closed']).map((status) => <option key={status} value={status}>{status}</option>)}</select><ChevronDown size={12} /></label>
+      {report.status !== 'Found' && report.status !== 'Closed' && <button type="button" className="dashboard-found-button" disabled={busy} onClick={() => onStatus(report.kind, report.id, 'Found')}><CheckCircle2 size={14} /> Mark as found</button>}
+      <label className="status-select" aria-label={`Update status for ${report.petName || report.petType}`}><select value={report.status} disabled={busy} onChange={(event) => onStatus(report.kind, report.id, event.target.value)} aria-label="Update report status">{(report.kind === 'lost' ? ['Missing', 'Found', 'Closed'] : ['Looking for owner', 'Found', 'Closed']).map((status) => <option key={status} value={status}>{status}</option>)}</select><ChevronDown size={12} /></label>
       <button type="button" className="dashboard-delete-button" disabled={busy} onClick={() => onDelete(report.kind, report.id)} aria-label="Delete report"><X size={16} /></button>
     </div>
   </div>

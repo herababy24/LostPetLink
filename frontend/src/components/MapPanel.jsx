@@ -53,6 +53,7 @@ function MapViewport({ reports, selected, focusReportId, searchActive, resetToDe
 function ReportMarker({ report, focused }) {
   const marker = useRef(null)
   const wasFocused = useRef(false)
+  const isFound = report.map_kind === 'found' || report.kind === 'found' || report.status === 'Found'
 
   useEffect(() => {
     if (focused) marker.current?.openPopup()
@@ -65,8 +66,8 @@ function ReportMarker({ report, focused }) {
     center={[Number(report.latitude), Number(report.longitude)]}
     radius={8}
     pathOptions={{
-      color: report.kind === 'lost' ? '#b83834' : '#255f8a',
-      fillColor: report.kind === 'lost' ? '#d64b45' : '#397fae',
+      color: isFound ? '#255f8a' : '#b83834',
+      fillColor: isFound ? '#397fae' : '#d64b45',
       fillOpacity: 0.95,
       weight: 2,
     }}
@@ -74,10 +75,10 @@ function ReportMarker({ report, focused }) {
     <Popup minWidth={220}>
       <div className="map-report-popup">
         {report.photo && <img src={photoUrl(report.photo)} alt="" />}
-        <span className={`map-popup-status ${report.kind === 'lost' ? 'map-popup-lost' : 'map-popup-found'}`}>
-          {report.kind === 'lost' ? 'Missing pet' : 'Found pet'}
+        <span className={`map-popup-status ${isFound ? 'map-popup-found' : 'map-popup-lost'}`}>
+          {isFound ? 'Found pet' : 'Missing pet'}
         </span>
-        <strong>{report.pet_name || report.petName || `${report.petType || report.pet_type} ${report.kind === 'lost' ? 'missing' : 'found'}`}</strong>
+        <strong>{report.pet_name || report.petName || `${report.petType || report.pet_type} ${isFound ? 'found' : 'missing'}`}</strong>
         <span>{report.breed || report.petType || report.pet_type}</span>
         <small>{report.location || report.last_seen_location || report.location_found || 'Location not listed'}</small>
         {(report.created_at || report.date || report.date_last_seen || report.date_found) && <small>Reported {formatReportDate(report.created_at || report.date || report.date_last_seen || report.date_found)}</small>}

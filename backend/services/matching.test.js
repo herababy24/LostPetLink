@@ -119,7 +119,7 @@ test('inactive reports have their persisted matches cleared', async () => {
     async execute(sql, values = []) {
       queries.push({ sql, values })
       if (sql.startsWith('SELECT * FROM lost_pets WHERE id = ?')) {
-        return [[{ id: 7, status: 'Reunited' }]]
+        return [[{ id: 7, status: 'Found' }]]
       }
       if (sql === 'DELETE FROM pet_matches WHERE lost_pet_id = ?') return [{ affectedRows: 1 }]
       throw new Error(`Unexpected query in fake database: ${sql}`)

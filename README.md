@@ -13,6 +13,12 @@ LostPet Link connects people reporting missing pets with people who have found t
 2. Copy `backend/.env.example` to `backend/.env` and set your MySQL credentials plus a long random `JWT_SECRET`.
 3. Keep `DB_NAME=lostpet_link`. The API refuses to start without a configured JWT secret or a working database.
 
+For an existing installation, run `database/migrations/20261208_admin_global_notifications.sql` and `database/migrations/20261208_found_status.sql` once before starting the updated API. The migrations add admin roles and notification support, then convert legacy `Reunited` report statuses to `Found` without deleting reports or changing their IDs and relationships. To grant dashboard access, set the intended account's role directly in MySQL, for example:
+
+```sql
+UPDATE lostpet_link.users SET role = 'admin' WHERE email = 'admin@example.com';
+```
+
 ## Run locally
 
 In two terminals from the project root:
@@ -42,6 +48,9 @@ The client uses `http://localhost:4000/api` by default. Override this in `fronte
 - Public report search, filters, details, owner contact information, and recent-report statistics.
 - Leaflet/OpenStreetMap map selection and browsing with Photon/OpenStreetMap location suggestions; selected coordinates are stored with reports. Search suggestions are debounced and attributed to Photon/OpenStreetMap.
 - Explainable field-based lost/found match scores (not AI/image matching), persisted match pairs, in-app notifications, and Socket.IO notification events.
+- Global persisted notifications for every registered user when a missing-pet report is submitted, with real-time updates and unread counts.
+- Admin dashboard at `/admin` for database-backed user, missing/found report, and notification management. Admin API access verifies the account role against MySQL on every request.
+- Missing reports marked `Found` appear in Found Reports and on the map while retaining their original report links and database records.
 - REST API validation, parameterized SQL, bcrypt password hashes, JWT auth, upload validation, rate limiting, and Helmet headers.
 
 No sample pets are inserted. The homepage, dashboard, report browser, map, and match views reflect API/database data and present empty or connection states when no records or backend configuration are available. Email/SMS delivery and image-similarity matching are not included; notifications are in-app and real-time while the browser is connected.

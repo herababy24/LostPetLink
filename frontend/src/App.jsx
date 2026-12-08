@@ -2,6 +2,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { AuthProvider } from './context/AuthContext'
 import { useAuth } from './context/useAuth'
 import { Footer, Header, Protected } from './components/Layout'
+import { AdminPage } from './pages/AdminPage'
 import {
   AboutPage, AuthPage, BrowsePage, DashboardPage, HomePage, MatchesPage,
   PetDetailPage, ProfilePage, ReportFormPage,
@@ -15,7 +16,7 @@ function GuestRoute({ children }) {
 }
 
 function AppRoutes() {
-  const { authError } = useAuth()
+  const { authError, user } = useAuth()
   return <><Header />{authError && <div className="auth-error-banner" role="alert">{authError}</div>}<main><Routes>
     <Route path="/" element={<HomePage />} />
     <Route path="/about" element={<AboutPage />} />
@@ -27,6 +28,7 @@ function AppRoutes() {
     <Route path="/report/:kind" element={<Protected><ReportFormPage /></Protected>} />
     <Route path="/report/:kind/:id" element={<Protected><ReportFormPage /></Protected>} />
     <Route path="/dashboard" element={<Protected><DashboardPage /></Protected>} />
+    <Route path="/admin" element={<Protected>{user?.role === 'admin' ? <AdminPage /> : <Navigate to="/dashboard" replace />}</Protected>} />
     <Route path="/matches" element={<Protected><MatchesPage /></Protected>} />
     <Route path="/profile" element={<Protected><ProfilePage /></Protected>} />
     <Route path="*" element={<Navigate to="/" replace />} />

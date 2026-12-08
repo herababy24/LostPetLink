@@ -1,7 +1,8 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link, NavLink, Navigate, useLocation, useNavigate } from 'react-router-dom'
 import { Bell, Heart, LogOut, Menu, PawPrint, X } from 'lucide-react'
 import { useAuth } from '../context/useAuth'
+import { api } from '../services/api'
 
 export function Brand({ light = false }) {
   return <Link to="/" className={`brand ${light ? 'brand-light' : ''}`} aria-label="LostPet Link home">
@@ -11,9 +12,33 @@ export function Brand({ light = false }) {
 }
 
 export function Header() {
-  const { user, signOut } = useAuth()
+  const { user, signOut, socket } = useAuth()
   const [open, setOpen] = useState(false)
+  const [unreadCount, setUnreadCount] = useState(0)
+  const [notificationError, setNotificationError] = useState('')
   const navigate = useNavigate()
+  const location = useLocation()
+  useEffect(() => {
+    if (!user) {
+      return undefined
+    }
+    let active = true
+    const refresh = () => api('/notifications')
+      .then(({ unreadCount: count }) => {
+        if (active) { setUnreadCount(Number(count) || 0); setNotificationError('') }
+      })
+      .catch((error) => { if (active) setNotificationError(error.message) })
+    refresh()
+    const onNotification = () => refresh()
+    const onRead = () => refresh()
+    socket?.on('notification', onNotification)
+    window.addEventListener('lostpet:notifications-read', onRead)
+    return () => {
+      active = false
+      socket?.off('notification', onNotification)
+      window.removeEventListener('lostpet:notifications-read', onRead)
+    }
+  }, [user, socket, location.pathname])
   const logout = () => {
     signOut()
     setOpen(false)
@@ -32,9 +57,11 @@ export function Header() {
           <NavLink to="/about" onClick={() => setOpen(false)}>About</NavLink>
           {user ? (
             <div className="nav-actions">
-              <Link to="/dashboard" className="nav-icon-link" aria-label="Dashboard"><Bell size={18} /><span>Dashboard</span></Link>
+              <Link to="/dashboard" className="nav-icon-link" aria-label={`Dashboard, ${unreadCount} unread notifications`}><Bell size={18} /><span>Dashboard</span>{unreadCount > 0 && <span className="header-notification-count">{unreadCount > 99 ? '99+' : unreadCount}</span>}</Link>
+              {user.role === 'admin' && <Link to="/admin" className="login-link">Admin</Link>}
               <Link to="/profile" className="login-link">Profile</Link>
               <button type="button" className="button button-outline button-small" onClick={logout}><LogOut size={15} /> Log out</button>
+              {notificationError && <span className="notification-error" role="status">{notificationError}</span>}
             </div>
           ) : (
             <div className="nav-actions">

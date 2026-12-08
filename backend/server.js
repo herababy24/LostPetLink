@@ -11,8 +11,11 @@ import jwt from 'jsonwebtoken'
 import { Server } from 'socket.io'
 import pool from './config/db.js'
 import { requireAuth } from './middleware/auth.js'
+import { createRequireAdmin } from './middleware/admin.js'
 import { petPhotoUpload, removePetPhoto, verifyPetPhoto } from './middleware/upload.js'
 import { matchNewReport, notifyNearbyReport } from './services/matching.js'
+import { broadcastReportNotification, persistGlobalReportNotification } from './services/notifications.js'
+import { reportValues } from './services/reports.js'
 
 const app = express()
 const server = http.createServer(app)
@@ -29,16 +32,17 @@ const kinds = {
     dateField: 'date_last_seen',
     locationField: 'last_seen_location',
     descriptionField: 'description',
-    statusValues: ['Missing', 'Reunited', 'Closed'],
+    statusValues: ['Missing', 'Found', 'Closed'],
   },
   found: {
     table: 'found_pets',
     dateField: 'date_found',
     locationField: 'location_found',
     descriptionField: 'physical_description',
-    statusValues: ['Looking for owner', 'Reunited', 'Closed'],
+    statusValues: ['Looking for owner', 'Found', 'Closed'],
   },
 }
+const requireAdmin = createRequireAdmin(pool)
 const petTypes = ['Dog', 'Cat', 'Other']
 const genders = ['Male', 'Female', 'Unknown']
 
@@ -105,7 +109,7 @@ function validateReport(body, kind) {
   const textFields = kind === 'lost'
     ? ['pet_name', 'pet_type', 'breed', 'gender', 'age', 'color', 'distinguishing_features',
       'last_seen_location', 'date_last_seen', 'description']
-    : ['pet_type', 'breed', 'gender', 'color', 'physical_description', 'location_found', 'date_found', 'additional_notes']
+    : ['pet_name', 'pet_type', 'breed', 'gender', 'color', 'physical_description', 'location_found', 'date_found', 'additional_notes']
   if (textFields.some((field) => body[field] !== undefined && typeof body[field] !== 'string')) {
     return 'Report fields must be text.'
   }
@@ -119,7 +123,7 @@ function validateReport(body, kind) {
   if (date > new Date().toISOString().slice(0, 10)) return 'Report dates cannot be in the future.'
   const limits = kind === 'lost'
     ? { pet_name: 100, breed: 100, age: 40, color: 100, last_seen_location: 255, distinguishing_features: 10000, description: 10000 }
-    : { breed: 100, color: 100, location_found: 255, physical_description: 10000, additional_notes: 10000 }
+    : { pet_name: 100, breed: 100, color: 100, location_found: 255, physical_description: 10000, additional_notes: 10000 }
   if (Object.entries(limits).some(([field, max]) => (body[field] || '').length > max)) {
     return 'One or more report fields are too long.'
   }
@@ -135,28 +139,8 @@ function validateReport(body, kind) {
   return null
 }
 
-function reportValues(body, kind, userId, photoPath, includeUser = true) {
-  const values = []
-  if (includeUser) values.push(userId)
-  if (kind === 'lost') values.push(body.pet_name.trim())
-  values.push(body.pet_type, body.breed?.trim() || null, body.gender || 'Unknown')
-  if (kind === 'lost') values.push(body.age?.trim() || null)
-  values.push(body.color.trim())
-  if (kind === 'lost') values.push(body.distinguishing_features?.trim() || null)
-  values.push(body[kinds[kind].locationField].trim())
-  const hasCoordinates = body.latitude !== undefined && body.latitude !== null
-    && body.longitude !== undefined && body.longitude !== null
-    && String(body.latitude).trim() !== '' && String(body.longitude).trim() !== ''
-  values.push(hasCoordinates ? Number(body.latitude) : null)
-  values.push(hasCoordinates ? Number(body.longitude) : null)
-  values.push(body[kinds[kind].dateField])
-  if (kind === 'lost') values.push(body.description?.trim() || null)
-  values.push(photoPath)
-  return values
-}
-
 const lostColumns = 'user_id, pet_name, pet_type, breed, gender, age, color, distinguishing_features, last_seen_location, latitude, longitude, date_last_seen, description, photo_path'
-const foundColumns = 'user_id, pet_type, breed, gender, color, physical_description, location_found, latitude, longitude, date_found, additional_notes, photo_path'
+const foundColumns = 'user_id, pet_name, pet_type, breed, gender, color, physical_description, location_found, latitude, longitude, date_found, additional_notes, photo_path'
 const reportColumns = { lost: lostColumns, found: foundColumns }
 
 app.get('/api/health', async (_req, res, next) => {
@@ -182,7 +166,7 @@ app.post('/api/auth/register', authLimit, async (req, res, next) => {
       'INSERT INTO users (full_name, email, phone, password_hash) VALUES (?, ?, ?, ?)',
       [fullName.trim(), email.trim().toLowerCase(), phone.trim(), passwordHash],
     )
-    const user = { id: result.insertId, fullName: fullName.trim(), email: email.trim().toLowerCase(), phone: phone.trim() }
+    const user = { id: result.insertId, fullName: fullName.trim(), email: email.trim().toLowerCase(), phone: phone.trim(), role: 'user' }
     const token = jwt.sign(user, process.env.JWT_SECRET, { expiresIn: '7d' })
     return res.status(201).json({ token, user })
   } catch (error) {
@@ -202,7 +186,7 @@ app.post('/api/auth/login', authLimit, async (req, res, next) => {
     if (!rows[0] || !(await bcrypt.compare(password, rows[0].password_hash))) {
       return fail(res, 401, 'The email or password is incorrect.')
     }
-    const user = { id: rows[0].id, fullName: rows[0].full_name, email: rows[0].email, phone: rows[0].phone }
+    const user = { id: rows[0].id, fullName: rows[0].full_name, email: rows[0].email, phone: rows[0].phone, role: rows[0].role }
     const token = jwt.sign(user, process.env.JWT_SECRET, { expiresIn: '7d' })
     return res.json({ token, user })
   } catch (error) {
@@ -212,7 +196,7 @@ app.post('/api/auth/login', authLimit, async (req, res, next) => {
 
 app.get('/api/auth/me', requireAuth, async (req, res, next) => {
   try {
-    const [rows] = await pool.execute('SELECT id, full_name AS fullName, email, phone FROM users WHERE id = ?', [req.user.id])
+    const [rows] = await pool.execute('SELECT id, full_name AS fullName, email, phone, role FROM users WHERE id = ?', [req.user.id])
     if (!rows[0]) return fail(res, 404, 'User account not found.')
     return res.json({ user: rows[0] })
   } catch (error) {
@@ -230,7 +214,17 @@ app.put('/api/auth/me', requireAuth, async (req, res, next) => {
   try {
     await pool.execute('UPDATE users SET full_name = ?, email = ?, phone = ? WHERE id = ?',
       [fullName.trim(), email.trim().toLowerCase(), phone.trim(), req.user.id])
-    return res.json({ user: { id: req.user.id, fullName: fullName.trim(), email: email.trim().toLowerCase(), phone: phone.trim() } })
+    const [rows] = await pool.execute('SELECT role FROM users WHERE id = ?', [req.user.id])
+    if (!rows[0]) return fail(res, 404, 'User account not found.')
+    return res.json({
+      user: {
+        id: req.user.id,
+        fullName: fullName.trim(),
+        email: email.trim().toLowerCase(),
+        phone: phone.trim(),
+        role: rows[0].role,
+      },
+    })
   } catch (error) {
     if (error.code === 'ER_DUP_ENTRY') return fail(res, 409, 'An account with this email already exists.')
     return next(error)
@@ -243,8 +237,7 @@ app.get('/api/stats', async (_req, res, next) => {
       SELECT
         (SELECT COUNT(*) FROM lost_pets) AS lostReports,
         (SELECT COUNT(*) FROM found_pets) AS foundReports,
-        ((SELECT COUNT(*) FROM lost_pets WHERE status = 'Reunited') +
-         (SELECT COUNT(*) FROM found_pets WHERE status = 'Reunited')) AS reunions`)
+        (SELECT COUNT(*) FROM lost_pets WHERE status = 'Found') AS foundLostReports`)
     return res.json(rows[0])
   } catch (error) {
     return next(error)
@@ -261,12 +254,10 @@ app.get('/api/reports', async (req, res, next) => {
     const color = `%${String(req.query.color || '').slice(0, 100)}%`
     const location = `%${String(req.query.location || '').slice(0, 100)}%`
     const date = req.query.date || null
-    const queryFor = (kind) => {
+    const queryFor = (kind, status) => {
       const table = kinds[kind].table
       const locationField = kinds[kind].locationField
-      const dateField = kinds[kind].dateField
-      const status = kind === 'lost' ? "status = 'Missing'" : "status = 'Looking for owner'"
-      const nameFilter = kind === 'lost' ? 'OR pet_name LIKE ?' : ''
+      const nameFilter = 'OR pet_name LIKE ?'
       return pool.execute(
         `SELECT p.*, u.full_name, u.phone, u.email FROM ${table} p
          JOIN users u ON u.id = p.user_id
@@ -278,12 +269,16 @@ app.get('/api/reports', async (req, res, next) => {
          AND (? = '%%' OR COALESCE(breed, '') LIKE ? OR color LIKE ? OR ${locationField} LIKE ? ${nameFilter})
          ORDER BY p.created_at DESC LIMIT 100`,
         [type, type, breed, breed, color, color, location, location, date, date,
-          search, search, search, search, ...(kind === 'lost' ? [search] : [])],
+          search, search, search, search, search],
       )
     }
-    const kindsToQuery = requestedKind ? [req.query.kind] : ['lost', 'found']
-    const results = await Promise.all(kindsToQuery.map((kind) => queryFor(kind)))
-    const reports = results.flatMap(([rows], index) => rows.map((row) => normalizeReport(row, kindsToQuery[index])))
+    const queries = req.query.kind === 'found'
+      ? [['found', "status = 'Looking for owner'"], ['lost', "status = 'Found'"]]
+      : req.query.kind === 'lost'
+        ? [['lost', "status = 'Missing'"]]
+        : [['lost', "status = 'Missing'"], ['found', "status = 'Looking for owner'"], ['lost', "status = 'Found'"]]
+    const results = await Promise.all(queries.map(([kind, status]) => queryFor(kind, status)))
+    const reports = results.flatMap(([rows], index) => rows.map((row) => normalizeReport(row, queries[index][0])))
       .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
     return res.json({ reports })
   } catch (error) {
@@ -315,19 +310,30 @@ app.post('/api/reports/:kind', requireAuth, requireReportKind, petPhotoUpload.si
     return fail(res, 400, validationError)
   }
   let saved = false
+  let connection
   try {
     const values = reportValues(req.body, req.params.kind, req.user.id, req.file?.filename || null)
-    const [result] = await pool.execute(
+    connection = await pool.getConnection()
+    await connection.beginTransaction()
+    const [result] = await connection.execute(
       `INSERT INTO ${kind.table} (${reportColumns[req.params.kind]}) VALUES (${values.map(() => '?').join(', ')})`,
       values,
     )
+    const notification = req.params.kind === 'lost'
+      ? await persistGlobalReportNotification(req.params.kind, result.insertId, req.body.pet_type, connection)
+      : null
+    await connection.commit()
     saved = true
+    if (notification) broadcastReportNotification(io, notification)
     await matchNewReport(req.params.kind, result.insertId, io)
     await notifyNearbyReport(req.params.kind, result.insertId, io)
     return res.status(201).json({ id: result.insertId })
   } catch (error) {
+    if (connection && !saved) await connection.rollback()
     if (!saved && req.file) await discardPetPhoto(req.file.filename)
     return next(error)
+  } finally {
+    connection?.release()
   }
 })
 
@@ -513,6 +519,22 @@ app.get('/api/matches', requireAuth, async (req, res, next) => {
   }
 })
 
+app.get('/api/notifications', requireAuth, async (req, res, next) => {
+  try {
+    const [notifications] = await pool.execute(
+      'SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 50',
+      [req.user.id],
+    )
+    const [counts] = await pool.execute(
+      'SELECT COUNT(*) AS unreadCount FROM notifications WHERE user_id = ? AND is_read = FALSE',
+      [req.user.id],
+    )
+    return res.json({ notifications, unreadCount: counts[0].unreadCount })
+  } catch (error) {
+    return next(error)
+  }
+})
+
 app.patch('/api/notifications/:id/read', requireAuth, async (req, res, next) => {
   try {
     const [result] = await pool.execute(
@@ -543,10 +565,345 @@ app.patch('/api/notifications/read-all', requireAuth, async (req, res, next) => 
 app.get('/api/map', async (_req, res, next) => {
   try {
     const [lost] = await pool.execute(
-      "SELECT id, pet_name, pet_type, last_seen_location AS location, latitude, longitude, 'lost' AS kind FROM lost_pets WHERE status = 'Missing' AND latitude IS NOT NULL AND longitude IS NOT NULL")
+      "SELECT id, pet_name, pet_type, last_seen_location AS location, latitude, longitude, status, 'lost' AS kind, 'lost' AS map_kind FROM lost_pets WHERE status = 'Missing' AND latitude IS NOT NULL AND longitude IS NOT NULL")
+    const [foundLost] = await pool.execute(
+      "SELECT id, pet_name, pet_type, last_seen_location AS location, latitude, longitude, status, 'lost' AS kind, 'found' AS map_kind FROM lost_pets WHERE status = 'Found' AND latitude IS NOT NULL AND longitude IS NOT NULL")
     const [found] = await pool.execute(
-      "SELECT id, pet_type, location_found AS location, latitude, longitude, 'found' AS kind FROM found_pets WHERE status = 'Looking for owner' AND latitude IS NOT NULL AND longitude IS NOT NULL")
-    return res.json({ reports: [...lost, ...found] })
+      "SELECT id, pet_name, pet_type, location_found AS location, latitude, longitude, status, 'found' AS kind, 'found' AS map_kind FROM found_pets WHERE status = 'Looking for owner' AND latitude IS NOT NULL AND longitude IS NOT NULL")
+    return res.json({ reports: [...lost, ...foundLost, ...found] })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res, next) => {
+  try {
+    const [counts] = await pool.query(`
+      SELECT
+        (SELECT COUNT(*) FROM users) AS users,
+        (SELECT COUNT(*) FROM lost_pets WHERE status = 'Missing') AS lost,
+        (SELECT COUNT(*) FROM found_pets) AS found,
+        (SELECT COUNT(*) FROM lost_pets WHERE status = 'Found') AS foundLost,
+        (SELECT COUNT(*) FROM notifications) AS notifications`)
+    const [lost] = await pool.query(
+      `SELECT p.*, u.full_name, u.phone, u.email FROM lost_pets p JOIN users u ON u.id = p.user_id
+       ORDER BY p.created_at DESC LIMIT 5`)
+    const [found] = await pool.query(
+      `SELECT p.*, u.full_name, u.phone, u.email FROM found_pets p JOIN users u ON u.id = p.user_id
+       ORDER BY p.created_at DESC LIMIT 5`)
+    const [activities] = await pool.query(
+      `SELECT n.id, n.type, n.message, n.created_at, u.full_name
+       FROM notifications n JOIN users u ON u.id = n.user_id
+       ORDER BY n.created_at DESC LIMIT 10`)
+    return res.json({
+      counts: counts[0],
+      latestReports: [
+        ...lost.map((row) => normalizeReport(row, 'lost')),
+        ...found.map((row) => normalizeReport(row, 'found')),
+      ].sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))).slice(0, 8),
+      activities,
+    })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+app.get('/api/admin/users', requireAuth, requireAdmin, async (req, res, next) => {
+  const search = `%${String(req.query.search || '').slice(0, 100)}%`
+  const role = String(req.query.role || '')
+  if (role && !['user', 'admin'].includes(role)) return fail(res, 400, 'Choose a valid user role.')
+  try {
+    const [users] = await pool.execute(
+      `SELECT u.id, u.full_name AS fullName, u.email, u.phone, u.role, u.created_at,
+        (SELECT COUNT(*) FROM lost_pets l WHERE l.user_id = u.id AND l.status = 'Missing') AS lostReports,
+        ((SELECT COUNT(*) FROM found_pets f WHERE f.user_id = u.id) +
+         (SELECT COUNT(*) FROM lost_pets l WHERE l.user_id = u.id AND l.status = 'Found')) AS foundReports
+       FROM users u
+       WHERE (? = '%%' OR u.full_name LIKE ? OR u.email LIKE ? OR u.phone LIKE ?)
+         AND (? = '' OR u.role = ?)
+       ORDER BY u.created_at DESC`,
+      [search, search, search, search, role, role],
+    )
+    return res.json({ users })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+app.get('/api/admin/users/:id', requireAuth, requireAdmin, async (req, res, next) => {
+  if (!/^[1-9]\d*$/.test(req.params.id)) return fail(res, 400, 'Choose a valid user.')
+  try {
+    const [users] = await pool.execute(
+      'SELECT id, full_name AS fullName, email, phone, role, created_at, updated_at FROM users WHERE id = ?',
+      [req.params.id],
+    )
+    if (!users[0]) return fail(res, 404, 'User not found.')
+    const [lost] = await pool.execute(
+      `SELECT p.*, u.full_name, u.phone, u.email FROM lost_pets p JOIN users u ON u.id = p.user_id
+       WHERE p.user_id = ? ORDER BY p.created_at DESC`, [req.params.id])
+    const [found] = await pool.execute(
+      `SELECT p.*, u.full_name, u.phone, u.email FROM found_pets p JOIN users u ON u.id = p.user_id
+       WHERE p.user_id = ? ORDER BY p.created_at DESC`, [req.params.id])
+    const [foundLost] = await pool.execute(
+      `SELECT p.*, u.full_name, u.phone, u.email FROM lost_pets p JOIN users u ON u.id = p.user_id
+       WHERE p.user_id = ? AND p.status = 'Found' ORDER BY p.created_at DESC`, [req.params.id])
+    return res.json({
+      user: users[0],
+      lost: lost.map((row) => normalizeReport(row, 'lost')),
+      found: [
+        ...found.map((row) => normalizeReport(row, 'found')),
+        ...foundLost.map((row) => normalizeReport(row, 'lost')),
+      ],
+    })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+app.post('/api/admin/users', requireAuth, requireAdmin, async (req, res, next) => {
+  const { fullName, email, phone, password, role = 'user' } = req.body
+  if (typeof fullName !== 'string' || !fullName.trim() || fullName.trim().length > 120
+    || typeof email !== 'string' || email.length > 254 || !validEmail(email)
+    || typeof phone !== 'string' || !phone.trim() || phone.trim().length > 30
+    || typeof password !== 'string' || password.length < 8 || Buffer.byteLength(password, 'utf8') > 72
+    || !['user', 'admin'].includes(role)) {
+    return fail(res, 400, 'Enter a name, valid email, phone, password of at least 8 characters, and valid role.')
+  }
+  try {
+    const passwordHash = await bcrypt.hash(password, 12)
+    const [result] = await pool.execute(
+      'INSERT INTO users (full_name, email, phone, password_hash, role) VALUES (?, ?, ?, ?, ?)',
+      [fullName.trim(), email.trim().toLowerCase(), phone.trim(), passwordHash, role],
+    )
+    return res.status(201).json({ id: result.insertId })
+  } catch (error) {
+    if (error.code === 'ER_DUP_ENTRY') return fail(res, 409, 'An account with this email already exists.')
+    return next(error)
+  }
+})
+
+app.put('/api/admin/users/:id', requireAuth, requireAdmin, async (req, res, next) => {
+  if (!/^[1-9]\d*$/.test(req.params.id)) return fail(res, 400, 'Choose a valid user.')
+  const { fullName, email, phone, role } = req.body
+  if (typeof fullName !== 'string' || !fullName.trim() || fullName.trim().length > 120
+    || typeof email !== 'string' || email.length > 254 || !validEmail(email)
+    || typeof phone !== 'string' || !phone.trim() || phone.trim().length > 30
+    || !['user', 'admin'].includes(role)) {
+    return fail(res, 400, 'Enter a name, valid email, phone, and valid role.')
+  }
+  if (Number(req.params.id) === Number(req.user.id) && role !== 'admin') {
+    return fail(res, 400, 'You cannot remove your own administrator access.')
+  }
+  try {
+    const [result] = await pool.execute(
+      'UPDATE users SET full_name = ?, email = ?, phone = ?, role = ? WHERE id = ?',
+      [fullName.trim(), email.trim().toLowerCase(), phone.trim(), role, req.params.id],
+    )
+    if (!result.affectedRows) {
+      const [rows] = await pool.execute('SELECT id FROM users WHERE id = ?', [req.params.id])
+      if (!rows[0]) return fail(res, 404, 'User not found.')
+    }
+    return res.json({ updated: true })
+  } catch (error) {
+    if (error.code === 'ER_DUP_ENTRY') return fail(res, 409, 'An account with this email already exists.')
+    return next(error)
+  }
+})
+
+app.delete('/api/admin/users/:id', requireAuth, requireAdmin, async (req, res, next) => {
+  if (!/^[1-9]\d*$/.test(req.params.id)) return fail(res, 400, 'Choose a valid user.')
+  if (Number(req.params.id) === Number(req.user.id)) return fail(res, 400, 'You cannot delete your own account.')
+  let connection
+  try {
+    connection = await pool.getConnection()
+    await connection.beginTransaction()
+    const [users] = await connection.execute('SELECT id FROM users WHERE id = ? FOR UPDATE', [req.params.id])
+    if (!users[0]) {
+      await connection.rollback()
+      return fail(res, 404, 'User not found.')
+    }
+    const [photos] = await connection.execute(
+      'SELECT photo_path FROM lost_pets WHERE user_id = ? UNION ALL SELECT photo_path FROM found_pets WHERE user_id = ?',
+      [req.params.id, req.params.id],
+    )
+    await connection.execute('DELETE FROM users WHERE id = ?', [req.params.id])
+    await connection.commit()
+    for (const photo of photos) await discardPetPhoto(photo.photo_path)
+    return res.status(204).end()
+  } catch (error) {
+    if (connection) await connection.rollback()
+    return next(error)
+  } finally {
+    connection?.release()
+  }
+})
+
+app.get('/api/admin/reports/:kind', requireAuth, requireAdmin, requireReportKind, async (req, res, next) => {
+  const kind = reportKind(req.params.kind)
+  const search = `%${String(req.query.search || '').slice(0, 100)}%`
+  const status = String(req.query.status || '')
+  if (status && !kind.statusValues.includes(status)) return fail(res, 400, 'Choose a valid report status.')
+  try {
+    const queryFor = async (sourceKind, reportStatus) => {
+      const source = kinds[sourceKind]
+      const [rows] = await pool.execute(
+        `SELECT p.*, u.full_name, u.phone, u.email FROM ${source.table} p JOIN users u ON u.id = p.user_id
+         WHERE (? = '%%' OR p.pet_name LIKE ? OR p.pet_type LIKE ? OR p.breed LIKE ? OR p.color LIKE ?
+           OR p.${source.locationField} LIKE ? OR u.full_name LIKE ? OR u.email LIKE ?)
+           AND (? = '' OR p.status = ?)
+         ORDER BY p.created_at DESC`,
+        [search, search, search, search, search, search, search, search, reportStatus, reportStatus],
+      )
+      return rows.map((row) => normalizeReport(row, sourceKind))
+    }
+    const sourceKinds = req.params.kind === 'found'
+      ? [['found', status], ...(status === '' || status === 'Found' ? [['lost', 'Found']] : [])]
+      : [['lost', status]]
+    const reportLists = await Promise.all(sourceKinds.map(([sourceKind, reportStatus]) => queryFor(sourceKind, reportStatus)))
+    return res.json({
+      reports: reportLists.flat()
+        .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))),
+    })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+app.post('/api/admin/reports/:kind', requireAuth, requireAdmin, requireReportKind, petPhotoUpload.single('photo'), verifyPetPhoto, async (req, res, next) => {
+  const kind = reportKind(req.params.kind)
+  const validationError = validateReport(req.body, req.params.kind)
+  const userId = Number(req.body.user_id)
+  if (validationError || !Number.isSafeInteger(userId) || userId < 1) {
+    if (req.file) await discardPetPhoto(req.file.filename)
+    return fail(res, 400, validationError || 'Choose a valid report owner.')
+  }
+  let saved = false
+  try {
+    const [users] = await pool.execute('SELECT id FROM users WHERE id = ?', [userId])
+    if (!users[0]) {
+      if (req.file) await discardPetPhoto(req.file.filename)
+      return fail(res, 400, 'Choose an existing report owner.')
+    }
+    const values = reportValues(req.body, req.params.kind, userId, req.file?.filename || null)
+    const [result] = await pool.execute(
+      `INSERT INTO ${kind.table} (${reportColumns[req.params.kind]}) VALUES (${values.map(() => '?').join(', ')})`,
+      values,
+    )
+    saved = true
+    await matchNewReport(req.params.kind, result.insertId, io)
+    return res.status(201).json({ id: result.insertId })
+  } catch (error) {
+    if (!saved && req.file) await discardPetPhoto(req.file.filename)
+    return next(error)
+  }
+})
+
+app.put('/api/admin/reports/:kind/:id', requireAuth, requireAdmin, requireReportKind, petPhotoUpload.single('photo'), verifyPetPhoto, async (req, res, next) => {
+  const kind = reportKind(req.params.kind)
+  if (!/^[1-9]\d*$/.test(req.params.id)) {
+    if (req.file) await discardPetPhoto(req.file.filename)
+    return fail(res, 400, 'Choose a valid report.')
+  }
+  const validationError = validateReport(req.body, req.params.kind)
+  const userId = Number(req.body.user_id)
+  if (validationError || !Number.isSafeInteger(userId) || userId < 1) {
+    if (req.file) await discardPetPhoto(req.file.filename)
+    return fail(res, 400, validationError || 'Choose a valid report owner.')
+  }
+  let saved = false
+  try {
+    const [existing] = await pool.execute(`SELECT * FROM ${kind.table} WHERE id = ?`, [req.params.id])
+    if (!existing[0]) {
+      if (req.file) await discardPetPhoto(req.file.filename)
+      return fail(res, 404, 'Report not found.')
+    }
+    const [users] = await pool.execute('SELECT id FROM users WHERE id = ?', [userId])
+    if (!users[0]) {
+      if (req.file) await discardPetPhoto(req.file.filename)
+      return fail(res, 400, 'Choose an existing report owner.')
+    }
+    const values = reportValues(req.body, req.params.kind, userId, req.file?.filename || existing[0].photo_path)
+    const columns = reportColumns[req.params.kind].split(', ')
+    const assignments = columns.map((column) => `${column} = ?`).join(', ')
+    await pool.execute(`UPDATE ${kind.table} SET ${assignments} WHERE id = ?`, [...values, req.params.id])
+    saved = true
+    if (req.file && existing[0].photo_path) await discardPetPhoto(existing[0].photo_path)
+    await matchNewReport(req.params.kind, Number(req.params.id), io)
+    return res.json({ id: Number(req.params.id) })
+  } catch (error) {
+    if (!saved && req.file) await discardPetPhoto(req.file.filename)
+    return next(error)
+  }
+})
+
+app.patch('/api/admin/reports/:kind/:id/status', requireAuth, requireAdmin, requireReportKind, async (req, res, next) => {
+  const kind = reportKind(req.params.kind)
+  if (!/^[1-9]\d*$/.test(req.params.id)) return fail(res, 400, 'Choose a valid report.')
+  if (!kind.statusValues.includes(req.body.status)) return fail(res, 400, 'Choose a valid report status.')
+  try {
+    const [result] = await pool.execute(
+      `UPDATE ${kind.table} SET status = ? WHERE id = ?`,
+      [req.body.status, req.params.id],
+    )
+    if (!result.affectedRows) {
+      const [rows] = await pool.execute(`SELECT id FROM ${kind.table} WHERE id = ?`, [req.params.id])
+      if (!rows[0]) return fail(res, 404, 'Report not found.')
+    }
+    await matchNewReport(req.params.kind, Number(req.params.id), io)
+    return res.json({ updated: true, status: req.body.status })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+app.delete('/api/admin/reports/:kind/:id', requireAuth, requireAdmin, requireReportKind, async (req, res, next) => {
+  const kind = reportKind(req.params.kind)
+  if (!/^[1-9]\d*$/.test(req.params.id)) return fail(res, 400, 'Choose a valid report.')
+  try {
+    const [rows] = await pool.execute(`SELECT photo_path FROM ${kind.table} WHERE id = ?`, [req.params.id])
+    if (!rows[0]) return fail(res, 404, 'Report not found.')
+    await pool.execute(`DELETE FROM ${kind.table} WHERE id = ?`, [req.params.id])
+    await discardPetPhoto(rows[0].photo_path)
+    return res.status(204).end()
+  } catch (error) {
+    return next(error)
+  }
+})
+
+app.get('/api/admin/notifications', requireAuth, requireAdmin, async (_req, res, next) => {
+  try {
+    const [notifications] = await pool.query(
+      `SELECT n.*, u.full_name AS recipient_name, u.email AS recipient_email
+       FROM notifications n JOIN users u ON u.id = n.user_id
+       ORDER BY n.created_at DESC`)
+    return res.json({ notifications })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+app.post('/api/admin/notifications/announcements', requireAuth, requireAdmin, async (req, res, next) => {
+  const message = typeof req.body.message === 'string' ? req.body.message.trim() : ''
+  if (!message || message.length > 500) return fail(res, 400, 'Announcement must contain 1 to 500 characters.')
+  try {
+    const [result] = await pool.execute(
+      `INSERT INTO notifications (user_id, type, message)
+       SELECT id, 'announcement', ? FROM users`,
+      [message],
+    )
+    io.emit('notification', { type: 'announcement', message })
+    return res.status(201).json({ sent: result.affectedRows })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+app.delete('/api/admin/notifications/:id', requireAuth, requireAdmin, async (req, res, next) => {
+  if (!/^[1-9]\d*$/.test(req.params.id)) return fail(res, 400, 'Choose a valid notification.')
+  try {
+    const [result] = await pool.execute('DELETE FROM notifications WHERE id = ?', [req.params.id])
+    if (!result.affectedRows) return fail(res, 404, 'Notification not found.')
+    return res.status(204).end()
   } catch (error) {
     return next(error)
   }
